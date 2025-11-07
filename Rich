@@ -1,0 +1,226 @@
+# lockdown_gateway.py
+import os
+import re
+import json
+import sqlite3
+from datetime import datetime
+from flask import Flask, request, jsonify, abort
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.naive_bayes import MultinomialNB
+import pickle
+
+# Simple DB (SQLite) for prototype
+DB_PATH = "lockdown.db"
+MODEL_PATH = "spam_model.pkl"
+VECT_PATH = "tfidf.pkl"
+
+app = Flask(__name__)
+
+# -----------------------
+# Utility / DB functions
+# -----------------------
+def init_db():
+    with sqlite3.connect(DB_PATH) as c:
+        cur = c.cursor()
+        cur.execute("""CREATE TABLE IF NOT EXISTS messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        source TEXT,
+                        sender TEXT,
+                        subject TEXT,
+                        body TEXT,
+                        timestamp TEXT,
+                        score REAL,
+                        verdict TEXT,
+                        raw_json TEXT
+                    )""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS whitelist (addr TEXT PRIMARY KEY)""")
+        c.commit()
+
+def insert_message(source, sender, subject, body, score, verdict, raw_json):
+    ts = datetime.utcnow().isoformat()
+    with sqlite3.connect(DB_PATH) as c:
+        cur = c.cursor()
+        cur.execute("INSERT INTO messages (source,sender,subject,body,timestamp,score,verdict,raw_json) VALUES (?,?,?,?,?,?,?,?)",
+                    (source, sender, subject, body, ts, score, verdict, json.dumps(raw_json)))
+        c.commit()
+        return cur.lastrowid
+
+def is_whitelisted(addr):
+    with sqlite3.connect(DB_PATH) as c:
+        cur = c.cursor()
+        cur.execute("SELECT 1 FROM whitelist WHERE addr=?", (addr,))
+        return cur.fetchone() is not None
+
+def add_whitelist(addr):
+    with sqlite3.connect(DB_PATH) as c:
+        cur = c.cursor()
+        cur.execute("INSERT OR IGNORE INTO whitelist (addr) VALUES (?)", (addr,))
+        c.commit()
+
+# -----------------------
+# Simple Hybrid Classifier
+# -----------------------
+# Heuristics function
+def heuristic_score(sender, subject, body):
+    score = 0.0
+    text = (subject or "") + " " + (body or "")
+    # common scam patterns
+    if re.search(r"(urgent|verify|account suspended|wire|lottery|prize|password|ssn|social security)", text, re.IGNORECASE):
+        score += 0.4
+    if re.search(r"(click here|bit\.ly|tinyurl|free money|buy now)", text, re.IGNORECASE):
+        score += 0.3
+    if re.search(r"\$\d{3,}", text):
+        score += 0.15
+    # sender domain mismatch heuristic (example)
+    if sender and "@" in sender:
+        local, domain = sender.split("@", 1)
+        if domain.endswith("xyz") or domain.endswith("top"):
+            score += 0.2
+    return min(score, 1.0)
+
+# Load or train a tiny ML model
+def train_sample_model():
+    # small sample dataset for quick demo. In real deployment train on large labelled data.
+    samples = [
+        ("Win a million dollars now", "spam"),
+        ("Your invoice attached", "ham"),
+        ("Please verify your account password", "spam"),
+        ("Family dinner tomorrow?", "ham"),
+        ("Urgent: update billing", "spam"),
+        ("Project update and meeting notes", "ham"),
+    ]
+    texts = [s for s,_ in samples]
+    labels = [1 if lab=="spam" else 0 for _,lab in samples]
+    vec = TfidfVectorizer()
+    X = vec.fit_transform(texts)
+    clf = MultinomialNB()
+    clf.fit(X, labels)
+    with open(MODEL_PATH, "wb") as f:
+        pickle.dump(clf, f)
+    with open(VECT_PATH, "wb") as f:
+        pickle.dump(vec, f)
+    return clf, vec
+
+def load_model():
+    if not os.path.exists(MODEL_PATH) or not os.path.exists(VECT_PATH):
+        return train_sample_model()
+    with open(MODEL_PATH, "rb") as f:
+        clf = pickle.load(f)
+    with open(VECT_PATH, "rb") as f:
+        vec = pickle.load(f)
+    return clf, vec
+
+clf, vec = load_model()
+
+def ml_score(text):
+    if not text:
+        return 0.0
+    X = vec.transform([text])
+    prob = clf.predict_proba(X)[0]
+    # index 1 is spam probability for our training
+    return float(prob[1])
+
+# Decision: combine heuristics + ML
+def decide(sender, subject, body):
+    h = heuristic_score(sender, subject, body)
+    m = ml_score((subject or "") + " " + (body or ""))
+    combined = 0.6 * h + 0.4 * m
+    # thresholds: <0.3 allow, 0.3-0.6 quarantine, >0.6 block
+    if combined < 0.3:
+        verdict = "allow"
+    elif combined < 0.6:
+        verdict = "quarantine"
+    else:
+        verdict = "block"
+    return combined, verdict
+
+# -----------------------
+# Example: Twilio webhook for incoming SMS
+# -----------------------
+@app.route("/sms", methods=["POST"])
+def sms_webhook():
+    # In production: validate Twilio signature per docs!
+    from_number = request.form.get("From")
+    to_number = request.form.get("To")
+    body = request.form.get("Body")
+    raw = dict(request.form)
+    # quick whitelist check
+    if is_whitelisted(from_number):
+        score = 0.0
+        verdict = "allow"
+    else:
+        score, verdict = decide(from_number, "", body)
+    msg_id = insert_message("sms", from_number, "", body, score, verdict, raw)
+    # act based on verdict
+    if verdict == "allow":
+        # deliver (in real system: forward to user device or mailbox)
+        return ("", 204)
+    elif verdict == "quarantine":
+        # respond with challenge/request for verification (simple auto-reply)
+        # In real system: send a link with a single-use token
+        return jsonify({"status":"quarantined","id":msg_id, "message":"Message quarantined for review."})
+    else:
+        # block silently (or add sender to temp-block list)
+        return jsonify({"status":"blocked","id":msg_id}), 200
+
+# -----------------------
+# Example: Gmail polling skeleton (you must implement OAuth flow) - placeholder
+# -----------------------
+@app.route("/fetch_gmail_sample", methods=["POST"])
+def fetch_gmail_sample():
+    """
+    Placeholder: in production, implement Gmail API with OAuth2 and either:
+      - push notifications (watch) or
+      - polling via users.messages.list + users.messages.get
+    See Google Gmail API quickstart for Python.
+    """
+    # This endpoint simulates receiving an email payload
+    payload = request.get_json() or {}
+    sender = payload.get("from")
+    subject = payload.get("subject")
+    body = payload.get("body")
+    raw = payload
+    if is_whitelisted(sender):
+        score = 0.0; verdict="allow"
+    else:
+        score, verdict = decide(sender, subject, body)
+    msg_id = insert_message("email", sender, subject, body, score, verdict, raw)
+    return jsonify({"id": msg_id, "score": score, "verdict": verdict})
+
+# -----------------------
+# Admin endpoints
+# -----------------------
+@app.route("/admin/messages", methods=["GET"])
+def list_messages():
+    with sqlite3.connect(DB_PATH) as c:
+        cur = c.cursor()
+        cur.execute("SELECT id,source,sender,subject,timestamp,score,verdict FROM messages ORDER BY id DESC LIMIT 200")
+        rows = cur.fetchall()
+        keys = ["id","source","sender","subject","timestamp","score","verdict"]
+        return jsonify([dict(zip(keys,r)) for r in rows])
+
+@app.route("/admin/release/<int:msg_id>", methods=["POST"])
+def release_message(msg_id):
+    # admin manually releases from quarantine: set verdict->allow
+    with sqlite3.connect(DB_PATH) as c:
+        cur = c.cursor()
+        cur.execute("UPDATE messages SET verdict='allow' WHERE id=?", (msg_id,))
+        c.commit()
+    return jsonify({"status":"released","id":msg_id})
+
+@app.route("/admin/whitelist", methods=["POST"])
+def api_whitelist():
+    data = request.get_json() or {}
+    addr = data.get("addr")
+    if not addr:
+        abort(400)
+    add_whitelist(addr)
+    return jsonify({"whitelisted": addr})
+
+# -----------------------
+# bootstrap
+# -----------------------
+if __name__ == "__main__":
+    init_db()
+    # note: run behind HTTPS + reverse proxy in prod
+    app.run(host="0.0.0.0", port=5000, debug=True)
